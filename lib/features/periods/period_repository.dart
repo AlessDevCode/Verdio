@@ -38,15 +38,16 @@ class PeriodRepository {
     return r.map<PeriodItem>(PeriodItem.fromMap).toList();
   }
 
-  /// Agrega una partida a un período abierto. Si [increaseBudget] es true, el monto
-  /// planificado también se suma al presupuesto del período (misma transacción).
-  /// El servidor valida: período abierto, nombre único, categoría propia y monto >= 0.
+  /// Agrega una partida a un período abierto. El servidor valida: período abierto, nombre único,
+  /// categoría propia, monto >= 0 y fecha de vencimiento razonable.
   Future<String> addItem(
     String periodId, {
     required String name,
     String? categoryId,
     required double planned,
     bool increaseBudget = false,
+    String? reminder,
+    DateTime? dueDate,
   }) async {
     final id = await _c.rpc('add_period_item', params: {
       'p_period_id': periodId,
@@ -54,6 +55,8 @@ class PeriodRepository {
       'p_category_id': categoryId,
       'p_planned': planned,
       'p_increase_budget': increaseBudget,
+      'p_reminder': reminder,
+      'p_due_date': dueDate == null ? null : dbDate(dueDate),
     });
     return id as String;
   }
@@ -67,6 +70,8 @@ class PeriodRepository {
     String? categoryId,
     required double planned,
     bool adjustBudget = false,
+    String? reminder,
+    DateTime? dueDate,
   }) =>
       _c.rpc('update_period_item', params: {
         'p_item_id': itemId,
@@ -74,11 +79,13 @@ class PeriodRepository {
         'p_category_id': categoryId,
         'p_planned': planned,
         'p_adjust_budget': adjustBudget,
+        'p_reminder': reminder,
+        'p_due_date': dueDate == null ? null : dbDate(dueDate),
       });
 
+  /// El tipo (mensual / quincenal / personalizado) lo deduce el servidor de las fechas: no se elige.
   Future<String> create({
     required String name,
-    required PeriodKind kind,
     required DateTime start,
     required DateTime end,
     required double budget,
@@ -86,7 +93,6 @@ class PeriodRepository {
   }) async {
     final id = await _c.rpc('create_period', params: {
       'p_name': name,
-      'p_kind': kind.name,
       'p_start': dbDate(start),
       'p_end': dbDate(end),
       'p_budget': budget,

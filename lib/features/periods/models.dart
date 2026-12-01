@@ -53,9 +53,20 @@ class Period {
 }
 
 class PeriodItem {
-  const PeriodItem({required this.id, required this.name, required this.planned, this.categoryId});
+  const PeriodItem({
+    required this.id,
+    required this.name,
+    required this.planned,
+    this.categoryId,
+    this.reminder,
+    this.dueDate,
+  });
   final String id, name;
   final String? categoryId;
+
+  /// null = automático según la categoría · 'on' = siempre · 'off' = nunca.
+  final String? reminder;
+  final DateTime? dueDate;
   final double planned;
 
   factory PeriodItem.fromMap(Map<String, dynamic> m) => PeriodItem(
@@ -63,5 +74,7 @@ class PeriodItem {
         name: m['name'] as String,
         categoryId: m['category_id'] as String?,
         planned: num0(m['planned_amount']),
+        reminder: m['reminder'] as String?,
+        dueDate: m['due_date'] == null ? null : DateTime.parse(m['due_date'] as String),
       );
 }

@@ -4,6 +4,7 @@ import '../features/expenses/expense_repository.dart';
 import '../features/fund/fund_repository.dart';
 import '../features/periods/period_repository.dart';
 import '../features/stats/stats_repository.dart';
+import '../features/templates/template_repository.dart';
 
 /// Todo lo derivado de movimientos financieros. Las familias se invalidan completas.
 final _financeProviders = <ProviderOrFamily>[
@@ -14,9 +15,11 @@ final _financeProviders = <ProviderOrFamily>[
   fundBalanceProvider,
   fundFeedProvider,
   annualProvider,
+  statsDetailProvider,
+  templatesProvider,
 ];
 
-/// Invalida Períodos, Caja General y Resumen Anual en un solo paso.
+/// Invalida Períodos, Caja, Plantillas y Resumen (anual y detallado) en un solo paso.
 void invalidateFinance(WidgetRef ref) {
   for (final p in _financeProviders) {
     ref.invalidate(p);
@@ -24,10 +27,16 @@ void invalidateFinance(WidgetRef ref) {
 }
 
 /// Igual que [invalidateFinance], pero con un [ProviderContainer] capturado antes de un `await`.
-/// Permite refrescar los datos aunque la pantalla ya se haya cerrado mientras se esperaba.
 void invalidateFinanceIn(ProviderContainer container) {
   for (final p in _financeProviders) {
     container.invalidate(p);
+  }
+}
+
+/// Variante para código de providers/notifiers (que reciben un `Ref`).
+void invalidateFinanceFrom(Ref ref) {
+  for (final p in _financeProviders) {
+    ref.invalidate(p);
   }
 }
 

@@ -5,7 +5,8 @@ import '../../core/theme/app_theme.dart';
 import '../../core/utils/errors.dart';
 import '../../core/widgets/common.dart';
 import '../currency/currency.dart';
-import '../home/settings_sheet.dart';
+import '../home/account_button.dart';
+import '../tutorial/tutorial_target.dart';
 import 'template_editor_page.dart';
 import 'template_repository.dart';
 
@@ -20,22 +21,26 @@ class TemplatesPage extends ConsumerWidget {
     final fmt = ref.watch(moneyProvider);
     final templates = ref.watch(templatesProvider);
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Plantillas'),
-        actions: [IconButton(icon: const Icon(Icons.account_circle_outlined), onPressed: () => showSettingsSheet(context))],
+      appBar: AppBar(title: const Text('Plantillas'), actions: const [AccountButton()]),
+      floatingActionButton: TutorialTarget(
+        id: 'templates.add',
+        tab: 2,
+        child: FloatingActionButton.extended(
+          icon: const Icon(Icons.add_rounded),
+          label: const Text('Nueva plantilla'),
+          onPressed: () => _open(context),
+        ),
       ),
-      floatingActionButton: FloatingActionButton.extended(
-          icon: const Icon(Icons.add_rounded), label: const Text('Plantilla'), onPressed: () => _open(context)),
       body: AsyncView<List<ExpenseTemplate>>(
         value: templates,
         onRetry: () => ref.invalidate(templatesProvider),
         data: (list) => list.isEmpty
-            ? EmptyState(
+            // Sin botón propio: el único punto de creación es «Nueva plantilla».
+            ? const EmptyState(
                 icon: Icons.copy_all_rounded,
                 title: 'Organiza tus gastos habituales',
-                message: 'Crea una plantilla (alquiler, servicios, mercado…) y aplícala al crear cada período.',
-                actionLabel: 'Crear plantilla',
-                onAction: () => _open(context))
+                message: 'Toca «Nueva plantilla» para guardar tus gastos de siempre (alquiler, servicios, mercado…) y aplícala al crear cada período.',
+              )
             : ListView.separated(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
                 itemCount: list.length,

@@ -7,6 +7,7 @@ import '../../core/theme/app_theme.dart';
 import '../../core/utils/errors.dart';
 import '../../core/utils/formatters.dart';
 import '../currency/currency.dart';
+import '../fund/fund_repository.dart';
 import '../periods/models.dart';
 import 'expense_repository.dart';
 
@@ -141,9 +142,10 @@ class _State extends ConsumerState<AddExpenseSheet> {
             textAlign: TextAlign.center,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
+            onChanged: (_) => setState(() {}),
             style: const TextStyle(fontSize: 40, fontWeight: FontWeight.w800, color: AppColors.forest),
             decoration: InputDecoration(
-              hintText: '0.00',
+              hintText: ref.watch(moneyHintProvider),
               prefixText: '$symbol ',
               prefixStyle: const TextStyle(fontSize: 28, color: AppColors.muted),
               border: InputBorder.none,
@@ -152,6 +154,39 @@ class _State extends ConsumerState<AddExpenseSheet> {
               filled: false,
             ),
           ),
+          Builder(builder: (_) {
+            final amt = parseAmount(_amount.text);
+            if (_isEdit || amt == null || amt <= 0) return const SizedBox.shrink();
+            final fmt = ref.watch(moneyProvider);
+            String? line;
+            var warn = false;
+            if (widget.fromFund) {
+              final bal = ref.watch(fundBalanceProvider).valueOrNull;
+              if (bal != null) {
+                warn = bal - amt < 0;
+                line = warn
+                    ? 'Saldo insuficiente: la Caja tiene ${fmt(bal)}'
+                    : 'Caja: ${fmt(bal)} → ${fmt(bal - amt)}';
+              }
+            } else if (widget.period != null) {
+              final after = widget.period!.balance - amt;
+              warn = after < 0;
+              line = 'Disponible del período: ${fmt(widget.period!.balance)} → ${fmt(after)}';
+            }
+            if (line == null) return const SizedBox.shrink();
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                line,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: warn ? AppColors.danger : AppColors.muted,
+                ),
+              ),
+            );
+          }),
           TextField(
             controller: _desc,
             maxLength: 140,
@@ -194,7 +229,7 @@ class _State extends ConsumerState<AddExpenseSheet> {
             icon: _busy
                 ? const SizedBox(height: 18, width: 18, child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white))
                 : const Icon(Icons.check_rounded),
-            label: Text(_isEdit ? 'Guardar cambios' : 'Guardar gasto'),
+            label: Text(_isEdit ? 'Guardar cambios' : 'Agregar gasto'),
           ),
         ]),
       ),

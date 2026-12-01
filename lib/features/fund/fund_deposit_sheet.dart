@@ -8,10 +8,10 @@ import '../../core/utils/errors.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/common.dart';
 import '../currency/currency.dart';
+import '../tutorial/practical_tutorial_provider.dart';
+import '../tutorial/tutorial_target.dart';
 import 'fund_repository.dart';
 
-/// Registra un ingreso en la Caja General.
-/// Los tipos disponibles dependen del estado de la Caja (ver [FundStatus.availableKinds]).
 Future<void> showFundDepositSheet(BuildContext context) => showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -25,7 +25,6 @@ class FundDepositSheet extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // Se espera al historial: sin él no se sabe qué tipos de ingreso ofrecer.
     final status = ref.watch(fundStatusProvider);
     return status.when(
       loading: () => const SizedBox(height: 220, child: Center(child: CircularProgressIndicator())),
@@ -103,7 +102,6 @@ class _State extends ConsumerState<_DepositForm> {
       Navigator.pop(context);
     } catch (e) {
       if (!mounted) return;
-      // El servidor puede rechazar por un estado más nuevo (p. ej. el fondo inicial ya existe): se refresca.
       invalidateFinanceIn(container);
       showSnack(context, friendlyError(e), error: true);
       setState(() => _busy = false);
@@ -112,6 +110,7 @@ class _State extends ConsumerState<_DepositForm> {
 
   @override
   Widget build(BuildContext context) {
+    final tutorialOn = ref.watch(practicalTutorialProvider.select((s) => s.active));
     final symbol = ref.watch(currentCurrencyProvider).symbol;
     final kinds = widget.status.availableKinds;
     final locked = kinds.length == 1;
@@ -119,74 +118,85 @@ class _State extends ConsumerState<_DepositForm> {
     return Padding(
       padding: EdgeInsets.fromLTRB(20, 0, 20, 20 + MediaQuery.of(context).viewInsets.bottom),
       child: SingleChildScrollView(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
-          Text('Ingresar dinero a la Caja',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800, color: AppColors.forest)),
-          const SizedBox(height: 4),
-          Text(
-            locked
-                ? 'Tu Caja está vacía: el primer ingreso es tu fondo inicial. No pertenece a ningún período ni cuenta como gasto.'
-                : 'No pertenece a ningún período ni cuenta como gasto.',
-            style: const TextStyle(color: AppColors.muted, fontSize: 13),
-          ),
-          const SizedBox(height: 14),
-          Wrap(spacing: 8, runSpacing: 8, children: [
-            for (final k in kinds)
-              ChoiceChip(
-                avatar: locked ? const Icon(Icons.lock_rounded, size: 16) : null,
-                label: Text(k.label),
-                selected: _kind == k,
-                showCheckmark: false,
-                // Con una sola opción disponible el chip queda fijo (no se puede deseleccionar).
-                onSelected: locked
-                    ? null
-                    : (_) {
-                        HapticFeedback.selectionClick();
-                        setState(() => _kind = k);
-                      },
+        child: TutorialTarget(
+          id: 'deposit.form',
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+            Text('Ingresar dinero a la Caja',
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800, color: AppColors.forest)),
+            const SizedBox(height: 4),
+            Text(
+              locked
+                  ? 'Tu Caja está vacía: el primer ingreso es tu fondo inicial. No pertenece a ningún período ni cuenta como gasto.'
+                  : 'No pertenece a ningún período ni cuenta como gasto.',
+              style: const TextStyle(color: AppColors.muted, fontSize: 13),
+            ),
+            const SizedBox(height: 14),
+            TutorialTarget(
+              id: 'deposit.kinds',
+              child: Wrap(spacing: 8, runSpacing: 8, children: [
+                for (final k in kinds)
+                  ChoiceChip(
+                    avatar: locked ? const Icon(Icons.lock_rounded, size: 16) : null,
+                    label: Text(k.label),
+                    selected: _kind == k,
+                    showCheckmark: false,
+                    onSelected: locked
+                        ? null
+                        : (_) {
+                            HapticFeedback.selectionClick();
+                            setState(() => _kind = k);
+                          },
+                  ),
+              ]),
+            ),
+            if (!widget.status.hasInitial && !locked)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text(
+                  'Aún no registraste tu fondo inicial. Solo puede registrarse una vez.',
+                  style: TextStyle(color: AppColors.muted, fontSize: 12),
+                ),
               ),
+            const SizedBox(height: 8),
+            TutorialTarget(
+              id: 'deposit.amount',
+              child: TextField(
+                controller: _amount,
+                autofocus: !tutorialOn,
+                textAlign: TextAlign.center,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
+                style: const TextStyle(fontSize: 40, fontWeight: FontWeight.w800, color: AppColors.forest),
+                decoration: InputDecoration(
+                  hintText: ref.watch(moneyHintProvider),
+                  prefixText: '$symbol ',
+                  prefixStyle: const TextStyle(fontSize: 28, color: AppColors.muted),
+                  border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
+                  filled: false,
+                ),
+              ),
+            ),
+            TextField(
+              controller: _note,
+              maxLength: 140,
+              textCapitalization: TextCapitalization.sentences,
+              decoration: InputDecoration(labelText: 'Nota (opcional)', hintText: _kind.label, counterText: ''),
+            ),
+            const SizedBox(height: 16),
+            TutorialTarget(
+              id: 'deposit.save',
+              child: FilledButton.icon(
+                onPressed: _busy ? null : _save,
+                icon: _busy
+                    ? const SizedBox(height: 18, width: 18, child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white))
+                    : const Icon(Icons.add_rounded),
+                label: Text('Registrar ${_kind.label.toLowerCase()}'),
+              ),
+            ),
           ]),
-          if (!widget.status.hasInitial && !locked)
-            const Padding(
-              padding: EdgeInsets.only(top: 8),
-              child: Text(
-                'Aún no registraste tu fondo inicial. Solo puede registrarse una vez.',
-                style: TextStyle(color: AppColors.muted, fontSize: 12),
-              ),
-            ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _amount,
-            autofocus: true,
-            textAlign: TextAlign.center,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
-            style: const TextStyle(fontSize: 40, fontWeight: FontWeight.w800, color: AppColors.forest),
-            decoration: InputDecoration(
-              hintText: '0.00',
-              prefixText: '$symbol ',
-              prefixStyle: const TextStyle(fontSize: 28, color: AppColors.muted),
-              border: InputBorder.none,
-              enabledBorder: InputBorder.none,
-              focusedBorder: InputBorder.none,
-              filled: false,
-            ),
-          ),
-          TextField(
-            controller: _note,
-            maxLength: 140,
-            textCapitalization: TextCapitalization.sentences,
-            decoration: InputDecoration(labelText: 'Nota (opcional)', hintText: _kind.label, counterText: ''),
-          ),
-          const SizedBox(height: 16),
-          FilledButton.icon(
-            onPressed: _busy ? null : _save,
-            icon: _busy
-                ? const SizedBox(height: 18, width: 18, child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white))
-                : const Icon(Icons.add_rounded),
-            label: Text('Registrar ${_kind.label.toLowerCase()}'),
-          ),
-        ]),
+        ),
       ),
     );
   }

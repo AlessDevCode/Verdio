@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,15 +9,17 @@ import '../../core/theme/app_theme.dart';
 import '../../core/utils/errors.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/common.dart';
+import '../categories/category_behavior.dart';
+import '../categories/reminder_section.dart';
 import '../currency/currency.dart';
 import '../expenses/add_expense_sheet.dart';
 import '../expenses/expense_repository.dart';
+import '../tutorial/practical_tutorial_provider.dart';
+import '../tutorial/tutorial_target.dart';
 import 'edit_item_sheet.dart';
 import 'models.dart';
 import 'period_repository.dart';
 
-/// BottomSheet unificado: acumulador + historial (+ edición de la partida).
-/// [item] == null  =>  "Otros gastos" (gastos sueltos, sin límite presupuestal).
 Future<void> showBucketSheet(BuildContext context, {required Period period, PeriodItem? item}) =>
     showModalBottomSheet(
       context: context,
@@ -39,8 +43,9 @@ class _State extends ConsumerState<BucketSheet> {
   late DateTime _date;
   String? _categoryId;
   bool _editMode = false, _busy = false, _showHistory = false;
+  Expense? _undo;
+  Timer? _undoTimer;
 
-  /// El id de la partida no cambia al editarla; nombre, categoría y monto salen del estado fresco (ver build).
   String? get _itemId => widget.item?.id;
 
   @override
@@ -53,6 +58,7 @@ class _State extends ConsumerState<BucketSheet> {
 
   @override
   void dispose() {
+    _undoTimer?.cancel();
     _input.dispose();
     _note.dispose();
     super.dispose();
@@ -122,53 +128,84 @@ class _State extends ConsumerState<BucketSheet> {
   }
 
   Future<void> _deleteEntry(Expense e) async {
-    final fmt = ref.read(moneyProvider);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Eliminar movimiento'),
-        content: Text('Se quitarán ${fmt(e.amount)} del ${longDate(e.date)}.'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
-          FilledButton(
-            style: FilledButton.styleFrom(minimumSize: const Size(0, 44), backgroundColor: AppColors.danger),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Eliminar'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
     try {
       await ref.read(expenseRepositoryProvider).delete(e.id);
       if (!mounted) return;
       HapticFeedback.mediumImpact();
       invalidateFinance(ref);
-      showSnack(context, 'Movimiento eliminado');
+      _undoTimer?.cancel();
+      setState(() => _undo = e);
+      _undoTimer = Timer(const Duration(seconds: 8), () {
+        if (mounted) setState(() => _undo = null);
+      });
     } catch (err) {
       if (!mounted) return;
       showSnack(context, friendlyError(err), error: true);
     }
   }
 
+  Future<void> _restore() async {
+    final e = _undo;
+    if (e == null) return;
+    _undoTimer?.cancel();
+    setState(() => _undo = null);
+    try {
+      await ref.read(periodRepositoryProvider).addBucketExpense(
+            widget.period.id,
+            itemId: _itemId,
+            amount: e.amount,
+            note: e.description.isEmpty ? null : e.description,
+            date: e.date,
+            categoryId: _itemId == null ? e.categoryId : null,
+          );
+      if (!mounted) return;
+      invalidateFinance(ref);
+    } catch (err) {
+      if (!mounted) return;
+      showSnack(context, friendlyError(err), error: true);
+    }
+  }
+
+  /// Efecto de la acción sobre la partida y sobre el disponible del período (previsualización).
+  List<(String, Color?)> _impact(
+    String Function(num) fmt,
+    Period period,
+    double total,
+    double planned,
+    bool loose,
+    double newTotal,
+  ) {
+    final delta = newTotal - total;
+    final lines = <(String, Color?)>[];
+    if (!loose && planned > 0) {
+      final pct = (newTotal / planned * 100).round();
+      lines.add(newTotal > planned
+          ? ('Quedará en ${fmt(newTotal)} de ${fmt(planned)}: superas el límite por ${fmt(newTotal - planned)}', AppColors.danger)
+          : ('Quedará en ${fmt(newTotal)} de ${fmt(planned)} ($pct %)', null));
+    } else {
+      lines.add(('Total de ${loose ? 'otros gastos' : 'la partida'}: ${fmt(total)} → ${fmt(newTotal)}', null));
+    }
+    final after = period.balance - delta;
+    lines.add(('Disponible del período: ${fmt(period.balance)} → ${fmt(after)}', after < 0 ? AppColors.danger : null));
+    return lines;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final tutorialOn = ref.watch(practicalTutorialProvider.select((s) => s.active));
     final fmt = ref.watch(moneyProvider);
     final symbol = ref.watch(currentCurrencyProvider).symbol;
-    // Estado fresco del período (por si se cierra/reabre mientras el modal está abierto).
     final period = ref.watch(periodProvider(widget.period.id)).valueOrNull ?? widget.period;
     final readOnly = period.isClosed;
     final all = ref.watch(periodExpensesProvider(period.id)).valueOrNull ?? const <Expense>[];
     final cats = ref.watch(categoriesProvider).valueOrNull ?? const <Category>[];
     final catById = {for (final c in cats) c.id: c};
 
-    // La partida se resuelve contra el estado fresco: al editarla, el modal se actualiza al instante.
     final freshItems = ref.watch(periodItemsProvider(period.id)).valueOrNull;
     final PeriodItem? item = widget.item == null
         ? null
         : (freshItems?.where((i) => i.id == widget.item!.id).firstOrNull ?? widget.item);
 
-    // El total del cubo es SIEMPRE la suma de sus movimientos.
     final entries = all.where((e) => e.plannedItemId == _itemId && e.amount > 0).toList();
     final total = entries.fold<double>(0, (s, e) => s + e.amount);
 
@@ -178,6 +215,10 @@ class _State extends ConsumerState<BucketSheet> {
     final itemCategory = item?.categoryId == null ? null : catById[item!.categoryId];
     final v = _value;
     final preview = (!_editMode && v != null && v > 0) ? v : null;
+    final newTotal = _editMode ? (v != null && v >= 0 ? v : null) : (preview != null ? total + preview : null);
+    final insight = (item == null || readOnly)
+        ? null
+        : itemInsights(item: item, spent: total, period: period, behavior: behaviorOfName(itemCategory?.name)).firstOrNull;
     final historyOpen = readOnly || _showHistory;
 
     void openEdit() => showEditItemSheet(context, period: period, item: item!);
@@ -185,181 +226,211 @@ class _State extends ConsumerState<BucketSheet> {
     return Padding(
       padding: EdgeInsets.fromLTRB(20, 0, 20, 20 + MediaQuery.of(context).viewInsets.bottom),
       child: SingleChildScrollView(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
-          // ---- Encabezado: nombre (+ categoría) y botón de edición ----
-          Row(children: [
-            if (canEditItem) const SizedBox(width: 48), // equilibra el botón para mantener el título centrado
-            Expanded(
-              child: Column(children: [
-                Text(
-                  item?.name ?? 'Otros gastos',
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800, color: AppColors.forest),
-                ),
-                if (itemCategory != null)
-                  Padding(padding: const EdgeInsets.only(top: 6), child: Pill(itemCategory.name, color: itemCategory.color)),
-              ]),
-            ),
-            if (canEditItem)
-              IconButton(
-                tooltip: 'Editar partida',
-                icon: const Icon(Icons.edit_outlined, color: AppColors.primary),
-                onPressed: openEdit,
-              ),
-          ]),
-          if (readOnly)
-            const Padding(
-              padding: EdgeInsets.only(top: 6),
-              child: Center(child: Pill('Período cerrado · solo lectura', color: AppColors.muted)),
-            ),
-          const SizedBox(height: 10),
-          Center(
-            child: TweenAnimationBuilder<double>(
-              tween: Tween(end: total),
-              duration: const Duration(milliseconds: 350),
-              curve: Curves.easeOutCubic,
-              builder: (_, value, __) =>
-                  Text(fmt(value), style: const TextStyle(fontSize: 40, fontWeight: FontWeight.w800, color: AppColors.forest)),
-            ),
-          ),
-          Center(
-            child: isLoose
-                ? Text(
-                    'Gastos sin partida · ${entries.length} movimiento${entries.length == 1 ? '' : 's'}',
-                    style: const TextStyle(color: AppColors.muted),
-                  )
-                : (planned > 0
-                    ? Text('de ${fmt(planned)} planificado', style: const TextStyle(color: AppColors.muted))
-                    : (canEditItem
-                        // Atajo: una partida de plantilla sin monto invita a definirlo.
-                        ? InkWell(
-                            borderRadius: BorderRadius.circular(8),
-                            onTap: openEdit,
-                            child: const Padding(
-                              padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                              child: Text(
-                                'Sin monto planificado · Definir',
-                                style: TextStyle(color: AppColors.primary, fontWeight: FontWeight.w700, decoration: TextDecoration.underline),
-                              ),
-                            ),
-                          )
-                        : const Text('Sin monto planificado', style: TextStyle(color: AppColors.muted)))),
-          ),
-          if (!isLoose) ...[
-            const SizedBox(height: 12),
-            MoneyProgressBar(value: planned <= 0 ? (total > 0 ? 1 : 0) : total / planned),
-          ],
-          if (!readOnly) ...[
-            const SizedBox(height: 16),
-            SegmentedButton<bool>(
-              showSelectedIcon: false,
-              segments: const [
-                ButtonSegment(value: false, icon: Icon(Icons.add_rounded), label: Text('Sumar')),
-                ButtonSegment(value: true, icon: Icon(Icons.edit_rounded), label: Text('Editar total')),
-              ],
-              selected: {_editMode},
-              onSelectionChanged: (s) => _setMode(s.first, total),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _input,
-              autofocus: true,
-              textAlign: TextAlign.center,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
-              textInputAction: _editMode ? TextInputAction.done : TextInputAction.next,
-              onChanged: (_) => setState(() {}),
-              onSubmitted: (_) => _editMode && !_busy ? _apply() : null,
-              style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800),
-              decoration: InputDecoration(hintText: _editMode ? 'Nuevo total' : 'Monto a sumar', prefixText: '$symbol '),
-            ),
-            if (!_editMode) ...[
-              const SizedBox(height: 10),
-              TextField(
-                controller: _note,
-                maxLength: 140,
-                textCapitalization: TextCapitalization.sentences,
-                textInputAction: TextInputAction.done,
-                decoration: const InputDecoration(
-                  labelText: 'Descripción / detalle (opcional)',
-                  counterText: '',
-                  prefixIcon: Icon(Icons.notes_rounded),
-                ),
-              ),
-              if (isLoose && cats.isNotEmpty) ...[
-                const SizedBox(height: 10),
-                Wrap(spacing: 8, runSpacing: 4, children: [
-                  for (final c in cats)
-                    ChoiceChip(
-                      avatar: Icon(c.icon, size: 18, color: _categoryId == c.id ? Colors.white : c.color),
-                      label: Text(c.name),
-                      selected: _categoryId == c.id,
-                      selectedColor: c.color,
-                      labelStyle: TextStyle(color: _categoryId == c.id ? Colors.white : null, fontWeight: FontWeight.w600),
-                      showCheckmark: false,
-                      onSelected: (s) {
-                        HapticFeedback.selectionClick();
-                        setState(() => _categoryId = s ? c.id : null);
-                      },
-                    ),
+        child: TutorialTarget(
+          id: 'bucket.form',
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
+            Row(children: [
+              if (canEditItem) const SizedBox(width: 48),
+              Expanded(
+                child: Column(children: [
+                  Text(
+                    item?.name ?? 'Otros gastos',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800, color: AppColors.forest),
+                  ),
+                  if (itemCategory != null)
+                    Padding(padding: const EdgeInsets.only(top: 6), child: Pill(itemCategory.name, color: itemCategory.color)),
                 ]),
-              ],
-            ],
-            const SizedBox(height: 10),
-            InkWell(
-              borderRadius: BorderRadius.circular(16),
-              onTap: _pickDate,
-              child: InputDecorator(
-                decoration: InputDecoration(
-                  labelText: _editMode ? 'Fecha del ajuste' : 'Fecha del gasto',
-                  suffixIcon: const Icon(Icons.calendar_today_rounded),
+              ),
+              if (canEditItem)
+                TutorialTarget(
+                  id: 'bucket.edit',
+                  child: IconButton(
+                    tooltip: 'Editar partida',
+                    icon: const Icon(Icons.edit_outlined, color: AppColors.primary),
+                    onPressed: openEdit,
+                  ),
                 ),
-                child: Text(longDate(_date)),
-              ),
-            ),
-            if (preview != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text('Nuevo total: ${fmt(total + preview)}', textAlign: TextAlign.center, style: const TextStyle(color: AppColors.muted)),
-              ),
-            if (_editMode)
+            ]),
+            if (readOnly)
               const Padding(
-                padding: EdgeInsets.only(top: 8),
-                child: Text(
-                  'Si subes el total se agrega un "Ajuste". Si lo bajas, se recortan primero los movimientos más recientes.',
+                padding: EdgeInsets.only(top: 6),
+                child: Center(child: Pill('Período cerrado · solo lectura', color: AppColors.muted)),
+              ),
+            const SizedBox(height: 10),
+            Center(
+              child: TweenAnimationBuilder<double>(
+                tween: Tween(end: total),
+                duration: const Duration(milliseconds: 350),
+                curve: Curves.easeOutCubic,
+                builder: (_, value, __) =>
+                    Text(fmt(value), style: const TextStyle(fontSize: 40, fontWeight: FontWeight.w800, color: AppColors.forest)),
+              ),
+            ),
+            Center(
+              child: isLoose
+                  ? Text(
+                      'Gastos sin partida · ${entries.length} movimiento${entries.length == 1 ? '' : 's'}',
+                      style: const TextStyle(color: AppColors.muted),
+                    )
+                  : (planned > 0
+                      ? Text('de ${fmt(planned)} planificado', style: const TextStyle(color: AppColors.muted))
+                      : (canEditItem
+                          ? InkWell(
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: openEdit,
+                              child: const Padding(
+                                padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                child: Text(
+                                  'Sin monto planificado · Definir',
+                                  style: TextStyle(color: AppColors.primary, fontWeight: FontWeight.w700, decoration: TextDecoration.underline),
+                                ),
+                              ),
+                            )
+                          : const Text('Sin monto planificado', style: const TextStyle(color: AppColors.muted)))),
+            ),
+            if (!isLoose) ...[
+              const SizedBox(height: 12),
+              MoneyProgressBar(value: planned <= 0 ? (total > 0 ? 1 : 0) : total / planned),
+              if (insight != null) Padding(padding: const EdgeInsets.only(top: 8), child: Center(child: InsightChip(insight))),
+            ],
+            if (!readOnly) ...[
+              const SizedBox(height: 16),
+              SegmentedButton<bool>(
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment(value: false, icon: Icon(Icons.add_rounded), label: Text('Sumar')),
+                  ButtonSegment(value: true, icon: Icon(Icons.edit_rounded), label: Text('Editar total')),
+                ],
+                selected: {_editMode},
+                onSelectionChanged: (s) => _setMode(s.first, total),
+              ),
+              const SizedBox(height: 12),
+              TutorialTarget(
+                id: 'bucket.input',
+                child: TextField(
+                  controller: _input,
+                  autofocus: !tutorialOn,
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: AppColors.muted, fontSize: 12),
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
+                  textInputAction: _editMode ? TextInputAction.done : TextInputAction.next,
+                  onChanged: (_) => setState(() {}),
+                  onSubmitted: (_) => _editMode && !_busy ? _apply() : null,
+                  style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800),
+                  decoration: InputDecoration(hintText: _editMode ? 'Nuevo total' : 'Monto a sumar', prefixText: '$symbol '),
                 ),
               ),
-            const SizedBox(height: 14),
-            FilledButton(
-              onPressed: _busy ? null : _apply,
-              child: _busy
-                  ? const SizedBox(height: 22, width: 22, child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white))
-                  : Text(_editMode ? 'Guardar total' : (preview != null ? '+ ${fmt(preview)}' : 'Sumar')),
+              if (!_editMode) ...[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _note,
+                  maxLength: 140,
+                  textCapitalization: TextCapitalization.sentences,
+                  textInputAction: TextInputAction.done,
+                  decoration: const InputDecoration(
+                    labelText: 'Descripción / detalle (opcional)',
+                    counterText: '',
+                    prefixIcon: Icon(Icons.notes_rounded),
+                  ),
+                ),
+                if (isLoose && cats.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Wrap(spacing: 8, runSpacing: 4, children: [
+                    for (final c in cats)
+                      ChoiceChip(
+                        avatar: Icon(c.icon, size: 18, color: _categoryId == c.id ? Colors.white : c.color),
+                        label: Text(c.name),
+                        selected: _categoryId == c.id,
+                        selectedColor: c.color,
+                        labelStyle: TextStyle(color: _categoryId == c.id ? Colors.white : null, fontWeight: FontWeight.w600),
+                        showCheckmark: false,
+                        onSelected: (s) {
+                          HapticFeedback.selectionClick();
+                          setState(() => _categoryId = s ? c.id : null);
+                        },
+                      ),
+                  ]),
+                ],
+              ],
+              const SizedBox(height: 10),
+              InkWell(
+                borderRadius: BorderRadius.circular(16),
+                onTap: _pickDate,
+                child: InputDecorator(
+                  decoration: InputDecoration(
+                    labelText: _editMode ? 'Fecha del ajuste' : 'Fecha del gasto',
+                    suffixIcon: const Icon(Icons.calendar_today_rounded),
+                  ),
+                  child: Text(longDate(_date)),
+                ),
+              ),
+              if (newTotal != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Column(children: [
+                    for (final (text, color) in _impact(fmt, period, total, planned, isLoose, newTotal))
+                      Text(text,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: color ?? AppColors.muted)),
+                  ]),
+                ),
+              if (_editMode)
+                const Padding(
+                  padding: EdgeInsets.only(top: 8),
+                  child: Text(
+                    'Si subes el total se agrega un "Ajuste". Si lo bajas, se recortan primero los movimientos más recientes.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: AppColors.muted, fontSize: 12),
+                  ),
+                ),
+              const SizedBox(height: 14),
+              TutorialTarget(
+                id: 'bucket.submit',
+                child: FilledButton(
+                  onPressed: _busy ? null : _apply,
+                  child: _busy
+                      ? const SizedBox(height: 22, width: 22, child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white))
+                      : Text(_editMode ? 'Guardar total' : (preview != null ? '+ ${fmt(preview)}' : 'Sumar')),
+                ),
+              ),
+              if (_undo != null)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 4, top: 8),
+                  padding: const EdgeInsets.fromLTRB(14, 2, 4, 2),
+                  decoration: BoxDecoration(color: AppColors.mint, borderRadius: BorderRadius.circular(14)),
+                  child: Row(children: [
+                    Expanded(child: Text('Movimiento eliminado (${fmt(_undo!.amount)})', style: const TextStyle(fontWeight: FontWeight.w600))),
+                    TextButton(
+                      style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
+                      onPressed: _restore,
+                      child: const Text('Deshacer'),
+                    ),
+                  ]),
+                ),
+              const SizedBox(height: 4),
+              TextButton.icon(
+                onPressed: () => setState(() => _showHistory = !_showHistory),
+                icon: Icon(_showHistory ? Icons.expand_less_rounded : Icons.history_rounded),
+                label: Text(_showHistory ? 'Ocultar historial' : 'Ver historial (${entries.length})'),
+              ),
+            ] else
+              const SizedBox(height: 14),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 250),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: historyOpen
+                  ? _History(
+                      entries: entries,
+                      categories: catById,
+                      onEdit: readOnly ? null : (e) => showAddExpenseSheet(context, period: period, editing: e),
+                      onDelete: readOnly ? null : _deleteEntry,
+                    )
+                  : const SizedBox(width: double.infinity),
             ),
-            const SizedBox(height: 4),
-            TextButton.icon(
-              onPressed: () => setState(() => _showHistory = !_showHistory),
-              icon: Icon(_showHistory ? Icons.expand_less_rounded : Icons.history_rounded),
-              label: Text(_showHistory ? 'Ocultar historial' : 'Ver historial (${entries.length})'),
-            ),
-          ] else
-            const SizedBox(height: 14),
-          AnimatedSize(
-            duration: const Duration(milliseconds: 250),
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.topCenter,
-            child: historyOpen
-                ? _History(
-                    entries: entries,
-                    categories: catById,
-                    onEdit: readOnly ? null : (e) => showAddExpenseSheet(context, period: period, editing: e),
-                    onDelete: readOnly ? null : _deleteEntry,
-                  )
-                : const SizedBox(width: double.infinity),
-          ),
-        ]),
+          ]),
+        ),
       ),
     );
   }

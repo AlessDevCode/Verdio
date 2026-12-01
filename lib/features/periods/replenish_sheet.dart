@@ -166,7 +166,7 @@ class _FormState extends ConsumerState<_Form> {
             onChanged: (_) => setState(() {}),
             style: const TextStyle(fontSize: 36, fontWeight: FontWeight.w800, color: AppColors.forest),
             decoration: InputDecoration(
-              hintText: '0.00',
+              hintText: ref.watch(moneyHintProvider),
               prefixText: '$symbol ',
               prefixStyle: const TextStyle(fontSize: 26, color: AppColors.muted),
               errorText: err,

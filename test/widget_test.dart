@@ -19,7 +19,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
 
-    expect(find.text('Verde Finanzas'), findsOneWidget);
+    expect(find.text('Verdio'), findsOneWidget);
     expect(find.text('Iniciar sesión'), findsOneWidget);
   });
 }

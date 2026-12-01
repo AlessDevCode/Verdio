@@ -5,12 +5,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/refresh.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/errors.dart';
+import '../../core/utils/formatters.dart';
 import '../../core/widgets/common.dart';
+import '../categories/reminder_section.dart';
 import '../currency/currency.dart';
 import '../expenses/expense_repository.dart';
 import 'models.dart';
 import 'period_repository.dart';
-import '../../core/utils/formatters.dart';
 
 /// Edita los metadatos de una partida: nombre, categoría y monto planificado.
 Future<void> showEditItemSheet(BuildContext context, {required Period period, required PeriodItem item}) =>
@@ -38,6 +39,9 @@ class _State extends ConsumerState<EditItemSheet> {
     text: widget.item.planned > 0 ? widget.item.planned.toStringAsFixed(2) : '',
   );
   late String? _categoryId = widget.item.categoryId;
+  late String? _reminder = widget.item.reminder;
+  late DateTime? _dueDate = widget.item.dueDate;
+  bool _sameDay(DateTime? a, DateTime? b) => a == null || b == null ? a == b : DateUtils.isSameDay(a, b);
   bool _adjustBudget = false, _busy = false;
 
   @override
@@ -58,6 +62,8 @@ class _State extends ConsumerState<EditItemSheet> {
             categoryId: _categoryId,
             planned: planned,
             adjustBudget: adjust,
+            reminder: _reminder,
+            dueDate: _dueDate,
           );
       invalidateFinanceIn(container); // partidas, historial, presupuesto, Períodos, Caja y Resumen anual
       if (!mounted) return;
@@ -118,7 +124,11 @@ class _State extends ConsumerState<EditItemSheet> {
     final budgetError = adjust && budgetAfterC < 0;
 
     final valid = name.isNotEmpty && !duplicate && planned != null && planned >= 0 && !budgetError;
-    final dirty = name != current.name || _categoryId != current.categoryId || _cents(value) != _cents(current.planned);
+    final dirty = name != current.name ||
+        _categoryId != current.categoryId ||
+        _cents(value) != _cents(current.planned) ||
+        _reminder != current.reminder ||
+        !_sameDay(_dueDate, current.dueDate);
 
     final plannedNow = items.fold<double>(0, (s, i) => s + i.planned);
     final plannedAfter = plannedNow - current.planned + value;
@@ -173,6 +183,15 @@ class _State extends ConsumerState<EditItemSheet> {
                 ),
               ),
           ],
+          const SizedBox(height: 12),
+          ReminderSection(
+            period: period,
+            categoryName: cats.where((c) => c.id == _categoryId).firstOrNull?.name,
+            reminder: _reminder,
+            dueDate: _dueDate,
+            onReminder: (v) => setState(() => _reminder = v),
+            onDueDate: (d) => setState(() => _dueDate = d),
+          ),
           const SizedBox(height: 14),
           TextField(
             controller: _planned,

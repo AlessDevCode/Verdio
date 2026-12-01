@@ -7,6 +7,7 @@ import '../../core/theme/app_theme.dart';
 import '../../core/utils/errors.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/common.dart';
+import '../categories/reminder_section.dart';
 import '../currency/currency.dart';
 import '../expenses/expense_repository.dart';
 import 'models.dart';
@@ -32,6 +33,8 @@ class _State extends ConsumerState<AddItemSheet> {
   final _name = TextEditingController();
   final _planned = TextEditingController();
   String? _categoryId;
+  String? _reminder;
+  DateTime? _dueDate;
   bool _increaseBudget = false, _busy = false;
 
   @override
@@ -53,6 +56,8 @@ class _State extends ConsumerState<AddItemSheet> {
             categoryId: _categoryId,
             planned: planned,
             increaseBudget: increase,
+            reminder: _reminder,
+            dueDate: _dueDate,
           );
       invalidateFinanceIn(container); // lista de partidas, presupuesto, Períodos, Caja y Resumen anual
       if (!mounted) return;
@@ -154,6 +159,15 @@ class _State extends ConsumerState<AddItemSheet> {
                 ),
             ]),
           ],
+          const SizedBox(height: 12),
+          ReminderSection(
+            period: period,
+            categoryName: cats.where((c) => c.id == _categoryId).firstOrNull?.name,
+            reminder: _reminder,
+            dueDate: _dueDate,
+            onReminder: (v) => setState(() => _reminder = v),
+            onDueDate: (d) => setState(() => _dueDate = d),
+          ),
           const SizedBox(height: 14),
           TextField(
             controller: _planned,

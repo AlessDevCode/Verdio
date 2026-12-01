@@ -7,14 +7,18 @@ import '../../core/theme/app_theme.dart';
 import '../../core/utils/errors.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/common.dart';
+import '../categories/category_behavior.dart';
+import '../categories/reminder_section.dart';
 import '../currency/currency.dart';
 import '../expenses/add_expense_sheet.dart';
 import '../expenses/expense_repository.dart';
+import '../fund/fund_repository.dart';
+import '../tutorial/tutorial_target.dart';
+import 'add_item_sheet.dart';
 import 'bucket_sheet.dart';
 import 'models.dart';
 import 'period_repository.dart';
 import 'replenish_sheet.dart';
-import 'add_item_sheet.dart';
 
 enum _PeriodView { items, history }
 
@@ -55,9 +59,6 @@ class _BodyState extends ConsumerState<_Body> {
   _PeriodView _view = _PeriodView.items;
   Period get p => widget.p;
 
-  // ---------------------------------------------------------------- helpers
-  /// Ejecuta una acción de negocio y refresca Períodos, Caja y Resumen anual.
-  /// El container se captura antes del await: los datos se refrescan aunque la pantalla ya no esté montada.
   Future<void> _guard(Future<void> Function() action, String ok) async {
     final container = ProviderScope.containerOf(context);
     try {
@@ -94,9 +95,9 @@ class _BodyState extends ConsumerState<_Body> {
         ),
       );
 
-  // ---------------------------------------------------------------- acciones
   Future<void> _close() async {
     final fmt = ref.read(moneyProvider);
+    final fund = ref.read(fundBalanceProvider).valueOrNull;
     final hasRem = p.balance > 0;
     final hasDeficit = p.balance < 0;
     final choice = await showDialog<bool>(
@@ -104,7 +105,9 @@ class _BodyState extends ConsumerState<_Body> {
       builder: (ctx) => AlertDialog(
         title: Text('Cerrar "${p.name}"'),
         content: Text(hasRem
-            ? 'Remanente: ${fmt(p.balance)}.\n\nSi lo envías a la Caja General ahora, no podrá reenviarse (salvo que reabras el período). Un período cerrado no admite más gastos.'
+            ? 'Remanente: ${fmt(p.balance)}.\n'
+                '${fund != null ? 'Si lo envías, la Caja pasará de ${fmt(fund)} a ${fmt(fund + p.balance)}.\n' : ''}'
+                '\nSi lo envías a la Caja General ahora, no podrá reenviarse (salvo que reabras el período). Un período cerrado no admite más gastos.'
             : hasDeficit
                 ? 'El período tiene un déficit de ${fmt(-p.balance)}. Podrás cubrirlo con una reposición desde la Caja después de cerrarlo.'
                 : 'El período no tiene remanente. Una vez cerrado no admitirá más gastos.'),
@@ -169,10 +172,36 @@ class _BodyState extends ConsumerState<_Body> {
     }
   }
 
-  Future<void> _deleteExpense(Expense e) =>
-      _guard(() => ref.read(expenseRepositoryProvider).delete(e.id), 'Movimiento eliminado');
+  /// Elimina un movimiento y ofrece «Deshacer» (reversible: no hace falta confirmar).
+  Future<void> _deleteExpense(Expense e) async {
+    final container = ProviderScope.containerOf(context);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref.read(expenseRepositoryProvider).delete(e.id);
+      invalidateFinanceIn(container);
+      HapticFeedback.mediumImpact();
+      showSnackOn(messenger, 'Movimiento eliminado', actionLabel: 'Deshacer', onAction: () async {
+        try {
+          await container.read(periodRepositoryProvider).addBucketExpense(
+                p.id,
+                itemId: e.plannedItemId,
+                amount: e.amount,
+                note: e.description.isEmpty ? null : e.description,
+                date: e.date,
+                categoryId: e.plannedItemId == null ? e.categoryId : null,
+              );
+          invalidateFinanceIn(container);
+          showSnackOn(messenger, 'Movimiento restaurado');
+        } catch (err) {
+          showSnackOn(messenger, friendlyError(err), error: true);
+        }
+      });
+    } catch (err) {
+      if (!mounted) return;
+      showSnack(context, friendlyError(err), error: true);
+    }
+  }
 
-  // ---------------------------------------------------------------- secciones
   List<Widget> _buildActions(String Function(num) fmt) {
     final deficit = p.balance < 0;
     if (!p.isClosed) {
@@ -187,10 +216,13 @@ class _BodyState extends ConsumerState<_Body> {
           ),
           const SizedBox(width: 12),
           Expanded(
-            child: FilledButton.icon(
-              onPressed: _close,
-              icon: const Icon(Icons.lock_outline_rounded),
-              label: const Text('Cerrar'),
+            child: TutorialTarget(
+              id: 'period.close',
+              child: FilledButton.icon(
+                onPressed: _close,
+                icon: const Icon(Icons.lock_outline_rounded),
+                label: const Text('Cerrar'),
+              ),
             ),
           ),
         ]),
@@ -250,7 +282,6 @@ class _BodyState extends ConsumerState<_Body> {
     required double plannedTotal,
   }) =>
       [
-        // Resumen de planificación: se recalcula solo al agregar partidas o cambiar el presupuesto.
         if (items.isNotEmpty || !p.isClosed) ...[
           const SizedBox(height: 14),
           _PlanSummary(planned: plannedTotal, available: p.available),
@@ -259,21 +290,34 @@ class _BodyState extends ConsumerState<_Body> {
           items.isEmpty ? 'Gastos' : 'Partidas',
           trailing: p.isClosed
               ? null
-              : TextButton.icon(
-                  onPressed: () => showAddItemSheet(context, period: p),
-                  icon: const Icon(Icons.add_rounded, size: 18),
-                  label: const Text('Partida'),
+              : TutorialTarget(
+                  id: 'period.addItem',
+                  child: TextButton.icon(
+                    onPressed: () => showAddItemSheet(context, period: p),
+                    icon: const Icon(Icons.add_rounded, size: 18),
+                    label: const Text('Partida'),
+                  ),
                 ),
         ),
         for (final it in items)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: _ItemCard(
-              item: it,
-              spent: spentByItem[it.id] ?? 0,
-              category: cats[it.categoryId],
-              editable: !p.isClosed,
-              onTap: () => showBucketSheet(context, period: p, item: it),
+            child: TutorialTarget(
+              id: 'period.item.first',
+              enabled: it == items.first,
+              child: _ItemCard(
+                item: it,
+                spent: spentByItem[it.id] ?? 0,
+                category: cats[it.categoryId],
+                editable: !p.isClosed,
+                insight: itemInsights(
+                  item: it,
+                  spent: spentByItem[it.id] ?? 0,
+                  period: p,
+                  behavior: behaviorOfName(cats[it.categoryId]?.name),
+                ).firstOrNull,
+                onTap: () => showBucketSheet(context, period: p, item: it),
+              ),
             ),
           ),
         if (!p.isClosed || looseCount > 0)
@@ -304,7 +348,6 @@ class _BodyState extends ConsumerState<_Body> {
         ),
       ];
     }
-    // `history` ya llega ordenado por fecha desc. (y creación desc.) desde la consulta SQL.
     DateTime? last;
     for (final e in history) {
       if (last == null || last != e.date) {
@@ -329,7 +372,6 @@ class _BodyState extends ConsumerState<_Body> {
     return out;
   }
 
-  // ---------------------------------------------------------------- build
   @override
   Widget build(BuildContext context) {
     final fmt = ref.watch(moneyProvider);
@@ -368,10 +410,13 @@ class _BodyState extends ConsumerState<_Body> {
       ),
       floatingActionButton: p.isClosed
           ? null
-          : FloatingActionButton.extended(
-              icon: const Icon(Icons.add_rounded),
-              label: const Text('Gasto'),
-              onPressed: () => showBucketSheet(context, period: p),
+          : TutorialTarget(
+              id: 'period.fab',
+              child: FloatingActionButton.extended(
+                icon: const Icon(Icons.add_rounded),
+                label: const Text('Nuevo gasto'),
+                onPressed: () => showBucketSheet(context, period: p),
+              ),
             ),
       body: RefreshIndicator(
         onRefresh: () async {
@@ -379,46 +424,52 @@ class _BodyState extends ConsumerState<_Body> {
           await ref.read(periodProvider(p.id).future);
         },
         child: ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 96), children: [
-          AppCard(
-            gradient: heroGradient,
-            padding: const EdgeInsets.all(20),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(rangeLabel(p.start, p.end), style: const TextStyle(color: Color(0xFFBFE5D1))),
-              const SizedBox(height: 10),
-              const Text('Disponible', style: TextStyle(color: Color(0xFFBFE5D1), fontSize: 13)),
-              Text(fmt(p.balance), style: const TextStyle(color: Colors.white, fontSize: 36, fontWeight: FontWeight.w800)),
-              const SizedBox(height: 14),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: LinearProgressIndicator(
-                  value: p.progress.clamp(0.0, 1.0).toDouble(),
-                  minHeight: 8,
-                  backgroundColor: Colors.white24,
-                  color: p.progress > 0.9 ? const Color(0xFFFFB4A8) : Colors.white,
+          TutorialTarget(
+            id: 'period.hero',
+            child: AppCard(
+              gradient: heroGradient,
+              padding: const EdgeInsets.all(20),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(rangeLabel(p.start, p.end), style: const TextStyle(color: Color(0xFFBFE5D1))),
+                const SizedBox(height: 10),
+                const Text('Disponible del período', style: TextStyle(color: Color(0xFFBFE5D1), fontSize: 13)),
+                Text(fmt(p.balance), style: const TextStyle(color: Colors.white, fontSize: 36, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 14),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: LinearProgressIndicator(
+                    value: p.progress.clamp(0.0, 1.0).toDouble(),
+                    minHeight: 8,
+                    backgroundColor: Colors.white24,
+                    color: p.progress > 0.9 ? const Color(0xFFFFB4A8) : Colors.white,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 14),
-              Row(children: [
-                _Stat('Presupuesto', fmt(p.budget)),
-                if (p.transfersIn > 0) _Stat('Desde Caja', fmt(p.transfersIn)),
-                _Stat('Gastado', fmt(p.spent)),
+                const SizedBox(height: 14),
+                Row(children: [
+                  _Stat('Presupuesto', fmt(p.budget)),
+                  if (p.transfersIn > 0) _Stat('Desde Caja', fmt(p.transfersIn)),
+                  _Stat('Gastado', fmt(p.spent)),
+                ]),
               ]),
-            ]),
+            ),
           ),
           const SizedBox(height: 14),
           ..._buildActions(fmt),
           const SizedBox(height: 16),
-          SegmentedButton<_PeriodView>(
-            showSelectedIcon: false,
-            segments: const [
-              ButtonSegment(value: _PeriodView.items, icon: Icon(Icons.pie_chart_outline_rounded), label: Text('Partidas')),
-              ButtonSegment(value: _PeriodView.history, icon: Icon(Icons.history_rounded), label: Text('Historial')),
-            ],
-            selected: {_view},
-            onSelectionChanged: (s) {
-              HapticFeedback.selectionClick();
-              setState(() => _view = s.first);
-            },
+          TutorialTarget(
+            id: 'period.toggle',
+            child: SegmentedButton<_PeriodView>(
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(value: _PeriodView.items, icon: Icon(Icons.pie_chart_outline_rounded), label: Text('Partidas')),
+                ButtonSegment(value: _PeriodView.history, icon: Icon(Icons.history_rounded), label: Text('Historial')),
+              ],
+              selected: {_view},
+              onSelectionChanged: (s) {
+                HapticFeedback.selectionClick();
+                setState(() => _view = s.first);
+              },
+            ),
           ),
           AnimatedSwitcher(
             duration: const Duration(milliseconds: 220),
@@ -443,8 +494,6 @@ class _BodyState extends ConsumerState<_Body> {
   }
 }
 
-// ======================================================================== widgets
-
 class _Stat extends StatelessWidget {
   const _Stat(this.label, this.value);
   final String label, value;
@@ -460,14 +509,15 @@ class _Stat extends StatelessWidget {
       );
 }
 
-/// Partida planificada (con barra de límite).
+/// Partida planificada (con barra de límite y un aviso discreto si corresponde).
 class _ItemCard extends ConsumerWidget {
-  const _ItemCard({required this.item, required this.spent, required this.editable, required this.onTap, this.category});
+  const _ItemCard({required this.item, required this.spent, required this.editable, required this.onTap, this.category, this.insight});
   final PeriodItem item;
   final double spent;
   final bool editable;
   final VoidCallback onTap;
   final Category? category;
+  final ItemInsight? insight;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -501,12 +551,15 @@ class _ItemCard extends ConsumerWidget {
         ]),
         const SizedBox(height: 10),
         MoneyProgressBar(value: item.planned <= 0 ? (spent > 0 ? 1 : 0) : spent / item.planned, height: 6),
+        if (insight != null) ...[
+          const SizedBox(height: 8),
+          Align(alignment: Alignment.centerLeft, child: InsightChip(insight!)),
+        ],
       ]),
     );
   }
 }
 
-/// "Otros gastos": gastos sueltos, sin barra de límite.
 class _LooseCard extends ConsumerWidget {
   const _LooseCard({required this.total, required this.count, required this.editable, required this.onTap});
   final double total;
@@ -528,7 +581,7 @@ class _LooseCard extends ConsumerWidget {
         const SizedBox(width: 12),
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('Otros gastos', style: TextStyle(fontWeight: FontWeight.w700)),
+            const Text('Otros gastos', style: const TextStyle(fontWeight: FontWeight.w700)),
             Text(
               count == 0 ? 'Sin movimientos' : '$count movimiento${count == 1 ? '' : 's'}',
               style: const TextStyle(color: AppColors.muted, fontSize: 12),
@@ -545,7 +598,6 @@ class _LooseCard extends ConsumerWidget {
   }
 }
 
-/// Fila del historial cronológico. En períodos cerrados es de solo lectura.
 class _HistoryTile extends ConsumerWidget {
   const _HistoryTile({
     required this.expense,
@@ -595,7 +647,6 @@ class _HistoryTile extends ConsumerWidget {
         decoration: BoxDecoration(color: AppColors.danger, borderRadius: BorderRadius.circular(22)),
         child: const Icon(Icons.delete_outline_rounded, color: Colors.white),
       ),
-      // Se borra y se refresca la lista (evita el assert de "dismissed widget still in tree").
       confirmDismiss: (_) async {
         await onDelete();
         return false;

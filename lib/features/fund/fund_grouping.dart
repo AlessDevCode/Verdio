@@ -1,30 +1,18 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
-import '../../core/utils/formatters.dart';
+import '../../core/utils/calendar.dart';
 import '../periods/models.dart';
 import '../periods/period_repository.dart';
 import 'fund_repository.dart';
-
-/// Cómo se agrupan los movimientos de la Caja.
-enum FundGrouping { months, fortnights, periods }
-
-extension FundGroupingX on FundGrouping {
-  String get label => switch (this) {
-        FundGrouping.months => 'Meses',
-        FundGrouping.fortnights => 'Quincenas',
-        FundGrouping.periods => 'Períodos',
-      };
-}
-
-DateTime _day(DateTime d) => DateTime(d.year, d.month, d.day);
-DateTime _nextDay(DateTime d) => DateTime(d.year, d.month, d.day + 1);
-DateTime _prevDay(DateTime d) => DateTime(d.year, d.month, d.day - 1);
 
 /// dd/MM/yyyy
 String dmy(DateTime d) => DateFormat('dd/MM/yyyy').format(d);
 
 const transitionTitle = 'Gastos de transición / Fuera de período';
+
+/// Identificador del filtro "Fuera de período" (junto a los ids de los períodos).
+const fundGapsToken = '__gaps__';
 
 class FundGroup {
   const FundGroup({
@@ -33,6 +21,7 @@ class FundGroup {
     required this.start,
     required this.end,
     required this.entries,
+    this.periodId,
     this.isTransition = false,
   });
 
@@ -40,6 +29,7 @@ class FundGroup {
   final String title;
   final DateTime start, end;
   final List<FundEntry> entries;
+  final String? periodId;
   final bool isTransition;
 
   double get income => entries.where((e) => e.isIncome).fold<double>(0, (s, e) => s + e.amount);
@@ -47,46 +37,48 @@ class FundGroup {
   double get net => income - outflow;
 }
 
-/// Parte TODOS los movimientos en grupos disjuntos: la suma de los netos de los grupos
-/// es exactamente el saldo de la Caja, sea cual sea el filtro.
-List<FundGroup> buildFundGroups(FundGrouping mode, List<FundEntry> entries, List<Period> periods) =>
-    switch (mode) {
-      FundGrouping.months => _byCalendar(entries, fortnights: false),
-      FundGrouping.fortnights => _byCalendar(entries, fortnights: true),
-      FundGrouping.periods => _byPeriods(entries, periods),
-    };
-
-List<FundGroup> _byCalendar(List<FundEntry> entries, {required bool fortnights}) {
-  final buckets = <DateTime, List<FundEntry>>{};
-  for (final e in entries) {
-    final d = _day(e.date);
-    final start = DateTime(d.year, d.month, fortnights && d.day > 15 ? 16 : 1);
-    (buckets[start] ??= []).add(e);
-  }
-  final starts = buckets.keys.toList()..sort((a, b) => b.compareTo(a));
-  final monthLabel = (DateTime s) => capitalize(DateFormat('MMMM y', 'es').format(s));
-  return [
-    for (final s in starts)
-      FundGroup(
-        key: '${fortnights ? 'q' : 'm'}-${dbDate(s)}',
-        title: fortnights ? '${s.day == 1 ? '1ª' : '2ª'} quincena · ${monthLabel(s)}' : monthLabel(s),
-        start: s,
-        end: fortnights && s.day == 1 ? DateTime(s.year, s.month, 15) : DateTime(s.year, s.month + 1, 0),
-        entries: buckets[s]!,
-      ),
-  ];
+class FundFilterOption {
+  const FundFilterOption({
+    required this.id,
+    required this.title,
+    required this.start,
+    required this.end,
+    required this.count,
+    this.isGap = false,
+    this.isCurrent = false,
+  });
+  final String id, title;
+  final DateTime start, end;
+  final int count;
+  final bool isGap, isCurrent;
 }
 
-List<FundGroup> _byPeriods(List<FundEntry> entries, List<Period> periods) {
-  // Los períodos no se solapan (restricción en BD): ordenados por inicio, también quedan ordenados por fin.
+class FundView {
+  const FundView({required this.all, required this.shown, required this.options, required this.selection});
+
+  /// Todos los grupos (uno por período, más los huecos entre períodos que tengan movimientos).
+  final List<FundGroup> all;
+
+  /// Grupos que pasan el filtro.
+  final List<FundGroup> shown;
+  final List<FundFilterOption> options;
+
+  /// Selección vigente (ya depurada de períodos que ya no existen).
+  final Set<String> selection;
+  bool get filtered => selection.isNotEmpty;
+}
+
+/// Reparte TODOS los movimientos en grupos disjuntos: la suma de los netos es exactamente el saldo de la Caja.
+/// Remanentes y reposiciones pertenecen a "su" período; ingresos y gastos directos, al período de su fecha.
+/// Lo que cae entre períodos va a "Fuera de período", con el rango exacto de cada hueco.
+List<FundGroup> buildFundGroups(List<FundEntry> entries, List<Period> periods) {
   final sorted = [...periods]..sort((a, b) => a.start.compareTo(b.start));
   final byId = {for (final p in sorted) p.id: p};
   final inPeriod = <String, List<FundEntry>>{};
-  final gaps = <int, List<FundEntry>>{}; // índice del hueco -> movimientos
+  final gaps = <int, List<FundEntry>>{};
 
   for (final e in entries) {
-    final d = _day(e.date);
-    // Remanentes y reposiciones pertenecen a "su" período; el resto se ubica por fecha.
+    final d = dateOnly(e.date);
     Period? target = e.periodId == null ? null : byId[e.periodId];
     if (target == null) {
       for (final p in sorted) {
@@ -107,43 +99,68 @@ List<FundGroup> _byPeriods(List<FundEntry> entries, List<Period> periods) {
 
   final groups = <FundGroup>[
     for (final p in sorted)
-      if (inPeriod[p.id] != null)
-        FundGroup(key: 'p-${p.id}', title: p.name, start: p.start, end: p.end, entries: inPeriod[p.id]!),
+      FundGroup(key: 'p-${p.id}', title: p.name, start: p.start, end: p.end, entries: inPeriod[p.id] ?? const [], periodId: p.id),
   ];
 
   for (final gap in gaps.entries) {
     final idx = gap.key;
-    final dates = gap.value.map((e) => _day(e.date)).toList()..sort();
-    // Rango exacto del hueco; en los extremos abiertos se usa el primer/último movimiento.
-    final start = idx == 0 ? dates.first : _nextDay(sorted[idx - 1].end);
-    final end = idx == sorted.length ? dates.last : _prevDay(sorted[idx].start);
-    groups.add(FundGroup(
-      key: 'gap-$idx',
-      title: transitionTitle,
-      start: start,
-      end: end,
-      entries: gap.value,
-      isTransition: true,
-    ));
+    final dates = gap.value.map((e) => dateOnly(e.date)).toList()..sort();
+    final start = idx == 0 ? dates.first : addDays(sorted[idx - 1].end, 1);
+    final end = idx == sorted.length ? dates.last : addDays(sorted[idx].start, -1);
+    groups.add(FundGroup(key: 'gap-$idx', title: transitionTitle, start: start, end: end, entries: gap.value, isTransition: true));
   }
 
   groups.sort((a, b) => b.start.compareTo(a.start));
   return groups;
 }
 
-final fundGroupingProvider = StateProvider<FundGrouping>((_) => FundGrouping.months);
+/// Ids de los períodos elegidos (y/o [fundGapsToken]). Vacío = sin filtro.
+final fundFilterProvider = StateProvider<Set<String>>((_) => <String>{});
 
-/// Historial agrupado según el filtro elegido. Se recalcula solo cuando cambia
-/// el historial, los períodos o el filtro.
-final fundGroupsProvider = Provider<AsyncValue<List<FundGroup>>>((ref) {
-  final mode = ref.watch(fundGroupingProvider);
+/// Historial de la Caja con el filtro aplicado. Se recalcula solo cuando cambia
+/// el historial, los períodos o la selección.
+final fundViewProvider = Provider<AsyncValue<FundView>>((ref) {
   final feed = ref.watch(fundFeedProvider);
   final periods = ref.watch(periodsProvider);
-  final needPeriods = mode == FundGrouping.periods;
+  final selected = ref.watch(fundFilterProvider);
 
   if (feed.hasError) return AsyncError(feed.error!, feed.stackTrace ?? StackTrace.current);
-  if (needPeriods && periods.hasError) return AsyncError(periods.error!, periods.stackTrace ?? StackTrace.current);
-  if (!feed.hasValue || (needPeriods && !periods.hasValue)) return const AsyncLoading();
+  if (periods.hasError) return AsyncError(periods.error!, periods.stackTrace ?? StackTrace.current);
+  if (!feed.hasValue || !periods.hasValue) return const AsyncLoading();
 
-  return AsyncData(buildFundGroups(mode, feed.requireValue, periods.valueOrNull ?? const <Period>[]));
+  final byId = {for (final p in periods.requireValue) p.id: p};
+  final all = buildFundGroups(feed.requireValue, periods.requireValue);
+
+  final options = <FundFilterOption>[
+    for (final g in all)
+      if (!g.isTransition)
+        FundFilterOption(
+          id: g.periodId!,
+          title: g.title,
+          start: g.start,
+          end: g.end,
+          count: g.entries.length,
+          isCurrent: byId[g.periodId]?.isCurrent ?? false,
+        ),
+  ];
+  final gapGroups = all.where((g) => g.isTransition).toList();
+  if (gapGroups.isNotEmpty) {
+    final starts = gapGroups.map((g) => g.start).toList()..sort();
+    final ends = gapGroups.map((g) => g.end).toList()..sort();
+    options.add(FundFilterOption(
+      id: fundGapsToken,
+      title: transitionTitle,
+      start: starts.first,
+      end: ends.last,
+      count: gapGroups.fold(0, (s, g) => s + g.entries.length),
+      isGap: true,
+    ));
+  }
+
+  final valid = selected.intersection({for (final o in options) o.id});
+  final shown = valid.isEmpty
+      ? all
+      : all.where((g) => g.isTransition ? valid.contains(fundGapsToken) : valid.contains(g.periodId)).toList();
+
+  return AsyncData(FundView(all: all, shown: shown, options: options, selection: valid));
 });

@@ -6,6 +6,7 @@ version: 1.0.0+1
 environment:
   sdk: '>=3.3.0 <4.0.0'
 
+
 dependencies:
   flutter:
     sdk: flutter
@@ -16,6 +17,11 @@ dependencies:
   google_sign_in: ^6.2.1
   intl: ^0.20.3
   fl_chart: ^0.68.0
+  pdf: ^3.11.1
+  printing: ^5.13.4
+  flutter_local_notifications: ^19.5.0
+  timezone: ^0.10.0
+  shared_preferences: ^2.3.2
 
 dev_dependencies:
   flutter_test:
@@ -32,3 +38,6 @@ flutter_launcher_icons:
   android: "launcher_icon"
   ios: true
   image_path: "assets/icon/app_verdio.png"
+
+dependency_overrides:
+  archive: ^4.1.1
